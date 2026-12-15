@@ -42,6 +42,13 @@ Dyson Local uses MQTT-based protocol to communicate with local Dyson devices usi
 - Dyson Pure Hot+Cool Link
 - Dyson Pure Humidity+Cool
 
+If a discovered device cannot be reached during startup, Dyson Local retries
+the discovered address every 30 seconds. Configure a DHCP reservation to avoid
+the address changing while retries are in progress.
+After a connection drops, the underlying MQTT client retries it. The
+integration marks entities unavailable while disconnected and requests fresh
+state when the connection is restored.
+
 ### Dyson Cloud
 
 Dyson Cloud uses HTTP-based API to communicate with cloud service. Currently it supports getting device credentials and show all devices as discovered entities under the Integrations page. It also supports getting cleaning maps as `camera` entities for 360 Eye robot vacuum.

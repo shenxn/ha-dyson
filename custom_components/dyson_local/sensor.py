@@ -114,6 +114,11 @@ class DysonSensorEnvironmental(CoordinatorEntity, DysonSensor):
         CoordinatorEntity.__init__(self, coordinator)
         DysonSensor.__init__(self, device, name)
 
+    @property
+    def available(self) -> bool:
+        """Require both the connection and the coordinator to be available."""
+        return self._device.is_connected and super().available
+
 
 class DysonBatterySensor(DysonSensor):
     """Dyson battery sensor."""

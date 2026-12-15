@@ -2,7 +2,6 @@
 
 import asyncio
 from datetime import timedelta
-from functools import partial
 import logging
 from typing import List, Optional
 
@@ -28,13 +27,16 @@ from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from .connection import DiscoveredConnection, ReconnectRefresh
 from .const import (
     CONF_CREDENTIAL,
     CONF_DEVICE_TYPE,
     CONF_SERIAL,
+    DATA_CONNECTIONS,
     DATA_COORDINATORS,
     DATA_DEVICES,
     DATA_DISCOVERY,
+    DATA_RECONNECT_REFRESH,
     DOMAIN,
 )
 
@@ -48,6 +50,8 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     hass.data[DOMAIN] = {
         DATA_DEVICES: {},
         DATA_COORDINATORS: {},
+        DATA_CONNECTIONS: {},
+        DATA_RECONNECT_REFRESH: {},
         DATA_DISCOVERY: None,
     }
     return True
@@ -81,35 +85,53 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         coordinator = None
 
     async def _async_forward_entry_setup():
-        for component in _async_get_platforms(device):
-            hass.async_create_task(
+        await asyncio.gather(
+            *(
                 hass.config_entries.async_forward_entry_setup(entry, component)
+                for component in _async_get_platforms(device)
+            )
+        )
+
+    async def refresh_after_reconnect():
+        try:
+            await hass.async_add_executor_job(device.request_current_status)
+            if coordinator is not None:
+                await hass.async_add_executor_job(device.request_environmental_data)
+        except DysonException as err:
+            _LOGGER.warning(
+                "Failed to refresh reconnected device %s: %s", device.serial, err
             )
 
-    def setup_entry(host: str, is_discovery: bool = True) -> bool:
+    async def setup_entry(host: str, is_discovery: bool = True) -> bool:
         try:
-            device.connect(host)
-        except DysonException:
+            await hass.async_add_executor_job(device.connect, host)
+        except DysonException as err:
             if is_discovery:
-                _LOGGER.error(
-                    "Failed to connect to device %s at %s",
+                _LOGGER.warning(
+                    "Failed to connect to device %s at %s; retrying: %s",
                     device.serial,
                     host,
+                    err,
                 )
-                return
-            raise ConfigEntryNotReady
+                return False
+            raise ConfigEntryNotReady from err
+        if is_discovery and connection.stopping:
+            await hass.async_add_executor_job(device.disconnect)
+            return True
         hass.data[DOMAIN][DATA_DEVICES][entry.entry_id] = device
         hass.data[DOMAIN][DATA_COORDINATORS][entry.entry_id] = coordinator
-        asyncio.run_coroutine_threadsafe(
-            _async_forward_entry_setup(), hass.loop
-        ).result()
+        hass.data[DOMAIN][DATA_RECONNECT_REFRESH][entry.entry_id] = ReconnectRefresh(
+            hass.loop, device, refresh_after_reconnect
+        )
+        await _async_forward_entry_setup()
+        return True
 
     host = entry.data.get(CONF_HOST)
     if host:
-        await hass.async_add_executor_job(
-            partial(setup_entry, host, is_discovery=False)
-        )
+        await setup_entry(host, is_discovery=False)
     else:
+        connection = DiscoveredConnection(hass.loop, setup_entry)
+        hass.data[DOMAIN][DATA_CONNECTIONS][entry.entry_id] = connection
         discovery = hass.data[DOMAIN][DATA_DISCOVERY]
         if discovery is None:
             discovery = DysonDiscovery()
@@ -124,7 +146,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, stop_discovery)
 
         await hass.async_add_executor_job(
-            discovery.register_device, device, setup_entry
+            discovery.register_device, device, connection.discovered
         )
 
     return True
@@ -132,7 +154,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload Dyson local."""
-    device = hass.data[DOMAIN][DATA_DEVICES][entry.entry_id]
+    connection = hass.data[DOMAIN][DATA_CONNECTIONS].get(entry.entry_id)
+    if connection is not None:
+        await connection.close()
+    device = hass.data[DOMAIN][DATA_DEVICES].get(entry.entry_id)
+    if device is None:
+        hass.data[DOMAIN][DATA_CONNECTIONS].pop(entry.entry_id, None)
+        return True
     ok = all(
         await asyncio.gather(
             *[
@@ -142,8 +170,12 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
     )
     if ok:
+        reconnect_refresh = hass.data[DOMAIN][DATA_RECONNECT_REFRESH][entry.entry_id]
+        await reconnect_refresh.close()
         hass.data[DOMAIN][DATA_DEVICES].pop(entry.entry_id)
         hass.data[DOMAIN][DATA_COORDINATORS].pop(entry.entry_id)
+        hass.data[DOMAIN][DATA_CONNECTIONS].pop(entry.entry_id, None)
+        hass.data[DOMAIN][DATA_RECONNECT_REFRESH].pop(entry.entry_id)
         await hass.async_add_executor_job(device.disconnect)
         # TODO: stop discovery
     return ok
@@ -178,9 +210,23 @@ class DysonEntity(Entity):
         """Call when entity is added to hass."""
         self._device.add_message_listener(self._on_message)
 
+    async def async_will_remove_from_hass(self) -> None:
+        """Remove the device listener when the entity is unloaded."""
+        self._device.remove_message_listener(self._on_message)
+        await super().async_will_remove_from_hass()
+
     def _on_message(self, message_type: MessageType) -> None:
-        if self._MESSAGE_TYPE is None or message_type == self._MESSAGE_TYPE:
+        if (
+            self._MESSAGE_TYPE is None
+            or message_type == self._MESSAGE_TYPE
+            or message_type == MessageType.STATE
+        ):
             self.schedule_update_ha_state()
+
+    @property
+    def available(self) -> bool:
+        """Return whether the device is connected."""
+        return self._device.is_connected
 
     @property
     def should_poll(self) -> bool:
